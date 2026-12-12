@@ -1,0 +1,897 @@
+--[[
+    EGG PANEL v2  (5 partes unidas + turbo)
+    auto = escolhe o melhor ovo, pega, entrega e repete sozinho
+    a aba de area e o filtro "min" valem pro auto
+]]
+
+local ok, err = pcall(function()
+    local Players = game:GetService("Players")
+    local RS = game:GetService("ReplicatedStorage")
+    local RunService = game:GetService("RunService")
+    local UIS = game:GetService("UserInputService")
+    local lp = Players.LocalPlayer
+    local pg = lp:WaitForChild("PlayerGui")
+    local G = (getgenv and getgenv()) or _G
+    if G.EggCleanup then pcall(G.EggCleanup) end
+
+    local running, busy, ghost, abort, carrying = true, false, false, false, false
+    local conns, tags, bad = {}, {}, {}
+    local cfg = { esp = false, drop = true, auto = false }
+    local base, selKey, area, sig = nil, nil, "Todas", ""
+    local ALT, ALT2 = 120, 260
+    local speeds = { 140, 200, 260, 350, 500 }
+    local si = 2
+    local SPEED = speeds[si]
+    local bv, bgy
+    local info, title, autoBtn, stroke
+    local stats = { eggs = 0, fails = 0, t0 = nil }
+
+    local C = {
+        bg = Color3.fromRGB(20, 22, 30),
+        card = Color3.fromRGB(34, 37, 50),
+        on = Color3.fromRGB(70, 150, 100),
+        off = Color3.fromRGB(150, 70, 70),
+        hot = Color3.fromRGB(190, 100, 50),
+        acc = Color3.fromRGB(255, 205, 80),
+        txt = Color3.fromRGB(235, 235, 240),
+    }
+    -- cor por raridade (indice = score do rarityOf)
+    local RC = {
+        Color3.fromRGB(190, 190, 190),
+        Color3.fromRGB(120, 220, 120),
+        Color3.fromRGB(90, 160, 255),
+        Color3.fromRGB(180, 100, 255),
+        Color3.fromRGB(255, 170, 40),
+        Color3.fromRGB(255, 80, 80),
+        Color3.fromRGB(255, 240, 150),
+        Color3.fromRGB(80, 240, 230),
+        Color3.fromRGB(255, 110, 200),
+    }
+
+    local function getRoot()
+        local ch = lp.Character
+        return ch and ch:FindFirstChild("HumanoidRootPart")
+    end
+    local function say(t) if info then info.Text = t end end
+
+    local function fmt(n)
+        if not n then return "?" end
+        local a = math.abs(n)
+        if a >= 1e12 then return string.format("%.2fT", n / 1e12) end
+        if a >= 1e9 then return string.format("%.2fB", n / 1e9) end
+        if a >= 1e6 then return string.format("%.2fM", n / 1e6) end
+        if a >= 1e3 then return string.format("%.1fK", n / 1e3) end
+        return tostring(math.floor(n * 100 + 0.5) / 100)
+    end
+
+    local function stopFly()
+        if bv then pcall(function() bv:Destroy() end) bv = nil end
+        if bgy then pcall(function() bgy:Destroy() end) bgy = nil end
+        local r = getRoot()
+        if r then r.AssemblyLinearVelocity = Vector3.zero end
+        local ch = lp.Character
+        local h = ch and ch:FindFirstChildOfClass("Humanoid")
+        if h then h.PlatformStand = false end
+    end
+
+    local gui = Instance.new("ScreenGui")
+    gui.Name = tostring(math.random(100000000, 999999999))
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.DisplayOrder = 999999
+    gui.Parent = pg
+
+    local function cleanup()
+        running = false
+        cfg.auto = false
+        for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+        for _, t in pairs(tags) do pcall(function() t.bb:Destroy() end) end
+        pcall(stopFly)
+        pcall(function() gui:Destroy() end)
+    end
+    G.EggCleanup = cleanup
+
+    -- noclip so enquanto voa
+    table.insert(conns, RunService.Stepped:Connect(function()
+        if ghost then
+            local ch = lp.Character
+            if ch then
+                for _, p in ipairs(ch:GetDescendants()) do
+                    if p:IsA("BasePart") then p.CanCollide = false end
+                end
+            end
+        end
+    end))
+
+    -- anti-afk
+    pcall(function()
+        local VU = game:GetService("VirtualUser")
+        table.insert(conns, lp.Idled:Connect(function()
+            pcall(function()
+                VU:CaptureController()
+                VU:ClickButton2(Vector2.new())
+            end)
+        end))
+    end)
+
+    -- ovos
+    local function eggPart(m)
+        if m:IsA("BasePart") then return m end
+        return m.PrimaryPart or m:FindFirstChildWhichIsA("BasePart", true)
+    end
+    local function scanEggs()
+        local out = {}
+        for _, v in ipairs(workspace:GetChildren()) do
+            if v:IsA("Model") and string.sub(v.Name, 1, 8) == "AreaEgg_" then
+                table.insert(out, v)
+            end
+        end
+        return out
+    end
+    local function areaOf(egg)
+        return string.match(egg.Name, "AreaEgg_%d+_(%a+)_Slot") or "?"
+    end
+    local function keyOf(egg)
+        local a, s = string.match(egg.Name, "AreaEgg_%d+_(%a+)_Slot_(%d+)")
+        if a then return a .. "_" .. s end
+        return egg.Name
+    end
+    local function resolve(key)
+        if not key then return nil end
+        for _, egg in ipairs(scanEggs()) do
+            if keyOf(egg) == key then return egg end
+        end
+        return nil
+    end
+
+    local order = { "common", "uncommon", "rare", "epic", "legendary", "mythic", "divine", "secret", "exclusive" }
+    local function rarityOf(egg)
+        local n = "?"
+        for _, c in ipairs(egg:GetChildren()) do
+            if c:IsA("Model") then n = c.Name break end
+        end
+        local low = string.lower(n)
+        local score = 0
+        for i, r in ipairs(order) do
+            if string.find(low, r, 1, true) then score = i end
+        end
+        return n, score
+    end
+
+    local keys = { "persec", "per_sec", "income", "money", "cash", "coin", "rate", "earn", "value" }
+    local function incomeOf(egg)
+        local best
+        local function check(name, v)
+            local lk = string.lower(name)
+            for _, w in ipairs(keys) do
+                if string.find(lk, w, 1, true) and (not best or v > best) then best = v end
+            end
+        end
+        for k, v in pairs(egg:GetAttributes()) do
+            if type(v) == "number" then check(k, v) end
+        end
+        for _, c in ipairs(egg:GetDescendants()) do
+            if c:IsA("NumberValue") or c:IsA("IntValue") then check(c.Name, c.Value) end
+        end
+        return best
+    end
+
+    -- filtro de raridade minima (vale pro auto e pro botao melhor)
+    local mins = { 0, 3, 4, 5, 6, 7, 8 }
+    local mi = 1
+    local function minLabel()
+        local s = mins[mi]
+        return s == 0 and "qualquer" or (order[s] .. "+")
+    end
+
+    -- melhor ovo: raridade, depois renda, depois o mais perto
+    local function pickBest()
+        local root = getRoot()
+        local rp = root and root.Position
+        local now = os.clock()
+        local bk, bs, bi, bd
+        for _, egg in ipairs(scanEggs()) do
+            local k = keyOf(egg)
+            local ban = bad[k]
+            if (not ban or ban < now) and (area == "Todas" or areaOf(egg) == area) then
+                local _, score = rarityOf(egg)
+                if score >= mins[mi] then
+                    local inc = incomeOf(egg) or -1
+                    local part = eggPart(egg)
+                    local d = (part and rp) and (part.Position - rp).Magnitude or 1e9
+                    if not bk or score > bs
+                        or (score == bs and (inc > bi or (inc == bi and d < bd))) then
+                        bk, bs, bi, bd = k, score, inc, d
+                    end
+                end
+            end
+        end
+        return bk
+    end
+
+    local function dumpEgg(egg)
+        local out = { egg:GetFullName() }
+        for k, v in pairs(egg:GetAttributes()) do
+            table.insert(out, "attr " .. tostring(k) .. " = " .. tostring(v))
+        end
+        for _, d in ipairs(egg:GetDescendants()) do
+            table.insert(out, d.ClassName .. " " .. d:GetFullName())
+            for k, v in pairs(d:GetAttributes()) do
+                table.insert(out, "  attr " .. tostring(k) .. " = " .. tostring(v))
+            end
+            if d:IsA("ValueBase") then
+                table.insert(out, "  value = " .. tostring(d.Value))
+            end
+        end
+        return table.concat(out, "\n")
+    end
+
+    -- esp
+    local function makeTag(egg)
+        local part = eggPart(egg)
+        if not part then return end
+        local bb = Instance.new("BillboardGui")
+        bb.Size = UDim2.fromOffset(150, 52)
+        bb.StudsOffset = Vector3.new(0, 4, 0)
+        bb.AlwaysOnTop = true
+        bb.Adornee = part
+        local t = Instance.new("TextLabel")
+        t.Size = UDim2.fromScale(1, 1)
+        t.BackgroundTransparency = 1
+        t.TextColor3 = C.acc
+        t.TextStrokeTransparency = 0.3
+        t.Font = Enum.Font.GothamBold
+        t.TextSize = 12
+        t.Parent = bb
+        bb.Parent = pg
+        tags[egg] = { bb = bb, lbl = t, part = part }
+    end
+    local function paintTag(egg, tg)
+        local name, score = rarityOf(egg)
+        local dist = ""
+        local root = getRoot()
+        if root and tg.part and tg.part.Parent then
+            dist = "\n" .. tostring(math.floor((tg.part.Position - root.Position).Magnitude)) .. " studs"
+        end
+        tg.lbl.TextColor3 = RC[score] or C.acc
+        tg.lbl.Text = name .. "\n$/s " .. fmt(incomeOf(egg)) .. dist
+    end
+    local function updateEsp()
+        if not cfg.esp then
+            for k, t in pairs(tags) do pcall(function() t.bb:Destroy() end) tags[k] = nil end
+            return
+        end
+        local alive = {}
+        for _, egg in ipairs(scanEggs()) do
+            alive[egg] = true
+            if not tags[egg] then pcall(makeTag, egg) end
+            local tg = tags[egg]
+            if tg then pcall(paintTag, egg, tg) end
+        end
+        for egg, tg in pairs(tags) do
+            if not alive[egg] or not egg.Parent then
+                pcall(function() tg.bb:Destroy() end)
+                tags[egg] = nil
+            end
+        end
+    end
+
+    -- voo
+    local function startFly()
+        local root = getRoot()
+        if not root then return end
+        if bv and not bv.Parent then bv = nil end
+        if bgy and not bgy.Parent then bgy = nil end
+        if not bv then
+            bv = Instance.new("BodyVelocity")
+            bv.MaxForce = Vector3.new(1e9, 1e9, 1e9)
+            bv.Velocity = Vector3.zero
+            bv.Parent = root
+        end
+        if not bgy then
+            bgy = Instance.new("BodyGyro")
+            bgy.MaxTorque = Vector3.new(1e9, 1e9, 1e9)
+            bgy.P = 1e5
+            bgy.CFrame = root.CFrame
+            bgy.Parent = root
+        end
+    end
+
+    local function flyTo(target, speed, each)
+        local root = getRoot()
+        if not root then return false end
+        startFly()
+        local t0 = os.clock()
+        local limit = (target - root.Position).Magnitude / speed * 2 + 3
+        while running and not (abort and not carrying) do
+            root = getRoot()
+            if not (root and bv and bv.Parent) then return false end
+            local diff = target - root.Position
+            if diff.Magnitude < 2.5 then bv.Velocity = Vector3.zero return true end
+            if os.clock() - t0 > limit then bv.Velocity = Vector3.zero return false end
+            bv.Velocity = diff.Unit * math.min(speed, diff.Magnitude * 10)
+            if bgy and (diff.X * diff.X + diff.Z * diff.Z) > 4 then
+                bgy.CFrame = CFrame.new(root.Position, root.Position + Vector3.new(diff.X, 0, diff.Z))
+            end
+            if each and each() then bv.Velocity = Vector3.zero return true end
+            RunService.Heartbeat:Wait()
+        end
+        return false
+    end
+
+    -- pegar ovo
+    local function eggPrompt(egg)
+        local p = egg and egg:FindFirstChild("CarryAreaEgg", true)
+        if p and p:IsA("ProximityPrompt") then return p end
+        return nil
+    end
+
+    local function findPrompt(egg, pos)
+        local own = eggPrompt(egg)
+        if own then return own end
+        local best, bd
+        for _, p in ipairs(workspace:GetDescendants()) do
+            if p:IsA("ProximityPrompt") and p.Name == "CarryAreaEgg" then
+                local par = p.Parent
+                if par and par:IsA("BasePart") then
+                    local d = (par.Position - pos).Magnitude
+                    if not bd or d < bd then best, bd = p, d end
+                end
+            end
+        end
+        return best
+    end
+
+    local function fire(p)
+        if not (p and p.Parent) then return end
+        p.HoldDuration = 0
+        p.RequiresLineOfSight = false
+        p.MaxActivationDistance = 80
+        if fireproximityprompt then
+            pcall(fireproximityprompt, p)
+        else
+            task.spawn(function()
+                pcall(function()
+                    p:InputHoldBegin()
+                    p:InputHoldEnd()
+                end)
+            end)
+        end
+    end
+
+    local function snap()
+        local s = {}
+        local ch = lp.Character
+        if ch then for _, c in ipairs(ch:GetChildren()) do s[c] = true end end
+        return s
+    end
+
+    local function holding(before, egg, part, epos)
+        local ch = lp.Character
+        if ch then
+            for _, c in ipairs(ch:GetChildren()) do
+                if not before[c] and (c:IsA("Tool") or c:IsA("Model")
+                    or string.find(string.lower(c.Name), "egg", 1, true)) then
+                    return true
+                end
+            end
+        end
+        if not egg.Parent or not part.Parent then return true end
+        if (part.Position - epos).Magnitude > 6 then return true end
+        return false
+    end
+
+    -- um ciclo completo: voa, pega, volta, solta. retorna got, motivo
+    local function run(key)
+        local egg = resolve(key)
+        local root = getRoot()
+        local part = egg and eggPart(egg)
+        if not (base and egg and root and part) then
+            say("ovo sumiu. escolha outro")
+            return false, "gone"
+        end
+        local bpos = base.Position
+        local epos = part.Position
+        local hum = lp.Character and lp.Character:FindFirstChildOfClass("Humanoid")
+        if hum then hum.PlatformStand = true end
+        ghost = true
+
+        flyTo(Vector3.new(root.Position.X, ALT, root.Position.Z), SPEED)
+        flyTo(Vector3.new(epos.X, ALT, epos.Z), SPEED)
+
+        local got, why = false, nil
+        carrying = false
+        for attempt = 1, 3 do
+            if (abort and not got) or not running then break end
+            egg = resolve(key)
+            if not egg then why = "gone" break end
+            part = eggPart(egg)
+            if not part then why = "gone" break end
+            epos = part.Position
+            say("pegando " .. attempt .. "/3")
+            local prompt = findPrompt(egg, epos)
+            local before = snap()
+            local n = 0
+            flyTo(epos + Vector3.new(0, 4, 0), SPEED, function()
+                n = n + 1
+                if not prompt then prompt = eggPrompt(egg) end
+                if n % 3 == 0 then fire(prompt) end
+                if holding(before, egg, part, epos) then got, carrying = true, true return true end
+                return false
+            end)
+            local t0 = os.clock()
+            while not got and os.clock() - t0 < 1.2 and running and not abort do
+                if not prompt then prompt = eggPrompt(egg) end
+                fire(prompt)
+                if holding(before, egg, part, epos) then got, carrying = true, true break end
+                task.wait(0.05)
+            end
+            if got then break end
+            local r = getRoot()
+            if r then flyTo(Vector3.new(r.Position.X, ALT, r.Position.Z), SPEED) end
+        end
+        if abort and not got then why = "abort" elseif not got and not why then why = "miss" end
+
+        -- volta (descida rapida, acompanha a velocidade escolhida)
+        local top = got and ALT2 or ALT
+        local r2 = getRoot()
+        if r2 then flyTo(Vector3.new(r2.Position.X, top, r2.Position.Z), SPEED) end
+        say(got and "voltando alto com o ovo" or "sem ovo. voltando")
+        flyTo(Vector3.new(bpos.X, top, bpos.Z), SPEED)
+        say("descendo")
+        flyTo(bpos + Vector3.new(0, 60, 0), math.max(90, SPEED * 0.8))
+        flyTo(bpos + Vector3.new(0, 3, 0), math.max(45, SPEED * 0.45))
+        stopFly()
+        ghost = false
+
+        local dropped = nil
+        if got and running then
+            task.wait(0.6)
+            if cfg.drop then
+                local net = RS:FindFirstChild("Network")
+                local drop = net and net:FindFirstChild("Eggs: RequestAreaEggDrop")
+                if drop and drop:IsA("RemoteFunction") then
+                    for _ = 1, 2 do
+                        local okd, res = pcall(function() return drop:InvokeServer() end)
+                        if okd then dropped = (res ~= false) end
+                        if not (okd and res == false) then break end
+                        task.wait(0.4)
+                    end
+                end
+            end
+            task.wait(0.3)
+        end
+        local r3 = getRoot()
+        if r3 and r3.Position.Y < bpos.Y - 4 then r3.CFrame = base end
+        if dropped == false then got, why = false, "nodrop" end
+        if got then
+            say("entregue. proximo")
+        elseif why == "abort" then
+            say("parado")
+        elseif why == "gone" then
+            say("ovo sumiu")
+        elseif why == "nodrop" then
+            say("servidor recusou o drop")
+        else
+            say("falhou")
+        end
+        return got, why
+    end
+
+    local function startRun(key)
+        if busy or not key then return false, "busy" end
+        busy, abort = true, false
+        if not stats.t0 then stats.t0 = os.clock() end
+        local ok2, got, why = pcall(run, key)
+        busy, ghost, abort, carrying = false, false, false, false
+        pcall(stopFly)
+        if not ok2 then
+            say("erro no voo")
+            warn("[egg] " .. tostring(got))
+            got, why = false, "err"
+        elseif got then
+            stats.eggs = stats.eggs + 1
+        end
+        sig = ""
+        return got == true, why
+    end
+
+    local function setAuto(v)
+        cfg.auto = v
+        if autoBtn then
+            autoBtn.Text = "auto: " .. (v and "on" or "off")
+            autoBtn.BackgroundColor3 = v and C.on or C.card
+        end
+        if stroke then stroke.Color = v and C.on or C.acc end
+        if v then
+            stats.fails = 0
+            say("auto ligado")
+        else
+            say(busy and "auto off. terminando o ciclo" or "auto desligado")
+        end
+    end
+
+    -- ui
+    local vs = (workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize) or Vector2.new(1280, 720)
+    local W = 320
+    local H = math.clamp(math.floor(vs.Y) - 24, 340, 470)
+    local frame = Instance.new("Frame")
+    frame.Size = UDim2.fromOffset(W, H)
+    frame.Position = UDim2.new(0.5, -W / 2, 0, 10)
+    frame.BackgroundColor3 = C.bg
+    frame.BorderSizePixel = 0
+    frame.Active = true
+    frame.Parent = gui
+    Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 12)
+    stroke = Instance.new("UIStroke")
+    stroke.Color = C.acc
+    stroke.Thickness = 1.5
+    stroke.Transparency = 0.4
+    stroke.Parent = frame
+
+    title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -90, 0, 28)
+    title.Position = UDim2.fromOffset(8, 0)
+    title.BackgroundTransparency = 1
+    title.Text = "egg panel (arraste aqui)"
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.TextColor3 = C.txt
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 13
+    title.Parent = frame
+
+    local function paintTitle()
+        if not title then return end
+        if stats.eggs == 0 then
+            title.Text = "egg panel (arraste aqui)"
+            return
+        end
+        local mn = math.max((os.clock() - (stats.t0 or os.clock())) / 60, 0.1)
+        title.Text = string.format("egg | %d ovos | %.1f/min", stats.eggs, stats.eggs / mn)
+    end
+
+    local function btn(text, x, y, w, h, cb)
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.fromOffset(w, h)
+        b.Position = UDim2.fromOffset(x, y)
+        b.BackgroundColor3 = C.card
+        b.TextColor3 = C.txt
+        b.Font = Enum.Font.GothamMedium
+        b.TextSize = 12
+        b.Text = text
+        b.BorderSizePixel = 0
+        b.ZIndex = 5
+        b.Parent = frame
+        Instance.new("UICorner", b).CornerRadius = UDim.new(0, 8)
+        table.insert(conns, b.MouseButton1Click:Connect(function() cb(b) end))
+        return b
+    end
+
+    local mini = Instance.new("TextButton")
+    mini.Size = UDim2.fromOffset(46, 46)
+    mini.BackgroundColor3 = C.card
+    mini.TextColor3 = C.acc
+    mini.Font = Enum.Font.GothamBold
+    mini.TextSize = 24
+    mini.Text = "+"
+    mini.Visible = false
+    mini.BorderSizePixel = 0
+    mini.Parent = gui
+    Instance.new("UICorner", mini).CornerRadius = UDim.new(1, 0)
+    local ms = Instance.new("UIStroke")
+    ms.Color = C.acc
+    ms.Parent = mini
+
+    btn("-", W - 76, 3, 32, 24, function()
+        mini.Position = UDim2.fromOffset(frame.AbsolutePosition.X, frame.AbsolutePosition.Y)
+        frame.Visible = false
+        mini.Visible = true
+    end)
+    btn("X", W - 40, 3, 32, 24, cleanup)
+    table.insert(conns, mini.MouseButton1Click:Connect(function()
+        frame.Position = UDim2.fromOffset(mini.AbsolutePosition.X, mini.AbsolutePosition.Y)
+        mini.Visible = false
+        frame.Visible = true
+    end))
+
+    info = Instance.new("TextLabel")
+    info.Size = UDim2.new(1, -10, 0, 20)
+    info.Position = UDim2.fromOffset(5, 124)
+    info.BackgroundTransparency = 1
+    info.TextColor3 = C.acc
+    info.Font = Enum.Font.GothamBold
+    info.TextSize = 12
+    info.Text = "salve a base primeiro"
+    info.Parent = frame
+
+    -- linha 1
+    btn("salvar base", 5, 32, 85, 26, function(b)
+        local r = getRoot()
+        if r then
+            base = r.CFrame
+            b.Text = "base salva"
+            b.BackgroundColor3 = C.on
+            say("escolha um ovo ou ligue o auto")
+        end
+    end)
+    btn("esp: off", 95, 32, 70, 26, function(b)
+        cfg.esp = not cfg.esp
+        b.Text = "esp: " .. (cfg.esp and "on" or "off")
+        b.BackgroundColor3 = cfg.esp and C.on or C.card
+        updateEsp()
+    end)
+    btn("vel " .. SPEED, 170, 32, 60, 26, function(b)
+        si = si % #speeds + 1
+        SPEED = speeds[si]
+        b.Text = "vel " .. SPEED
+        b.BackgroundColor3 = SPEED >= 350 and C.hot or C.card
+    end)
+    btn("soltar: on", 235, 32, 80, 26, function(b)
+        cfg.drop = not cfg.drop
+        b.Text = "soltar: " .. (cfg.drop and "on" or "off")
+        b.BackgroundColor3 = cfg.drop and C.card or C.off
+    end)
+
+    -- linha 2: auto / filtro / melhor / stop
+    autoBtn = btn("auto: off", 5, 62, 80, 26, function()
+        if cfg.auto then
+            setAuto(false)
+        else
+            if not base then say("salve a base primeiro") return end
+            setAuto(true)
+        end
+    end)
+    btn("min " .. minLabel(), 90, 62, 105, 26, function(b)
+        mi = mi % #mins + 1
+        b.Text = "min " .. minLabel()
+        b.BackgroundColor3 = mins[mi] > 0 and C.on or C.card
+    end)
+    btn("melhor", 200, 62, 70, 26, function()
+        if busy then say("ocupado") return end
+        if cfg.auto then say("desligue o auto primeiro") return end
+        if not base then say("salve a base primeiro") return end
+        local key = pickBest()
+        if not key then say("nenhum ovo nesse filtro") return end
+        selKey = key
+        task.spawn(startRun, key)
+    end)
+    btn("stop", 275, 62, 40, 26, function()
+        setAuto(false)
+        if busy then
+            abort = true
+            say(carrying and "parando depois de entregar" or "parando...")
+        end
+    end)
+
+    -- abas
+    local areas = { "Todas", "Sky", "Cosmic", "Snow", "Prehistoric", "AbyssOcean", "Volcano", "Lake", "Fairy", "Forest", "Desert", "Jungle", "CherryBlossom" }
+    local tabs = Instance.new("ScrollingFrame")
+    tabs.Size = UDim2.new(1, -10, 0, 30)
+    tabs.Position = UDim2.fromOffset(5, 92)
+    tabs.BackgroundTransparency = 1
+    tabs.BorderSizePixel = 0
+    tabs.ScrollBarThickness = 0
+    tabs.CanvasSize = UDim2.new()
+    tabs.AutomaticCanvasSize = Enum.AutomaticSize.X
+    tabs.ScrollingDirection = Enum.ScrollingDirection.X
+    tabs.Parent = frame
+    local tl = Instance.new("UIListLayout")
+    tl.FillDirection = Enum.FillDirection.Horizontal
+    tl.SortOrder = Enum.SortOrder.LayoutOrder
+    tl.Padding = UDim.new(0, 4)
+    tl.Parent = tabs
+    local tabBtns = {}
+    for i, a in ipairs(areas) do
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.fromOffset(#a * 7 + 20, 26)
+        b.BackgroundColor3 = (a == area) and C.on or C.card
+        b.TextColor3 = C.txt
+        b.Font = Enum.Font.GothamMedium
+        b.TextSize = 12
+        b.Text = a
+        b.BorderSizePixel = 0
+        b.LayoutOrder = i
+        b.Parent = tabs
+        Instance.new("UICorner", b).CornerRadius = UDim.new(0, 8)
+        tabBtns[a] = b
+        table.insert(conns, b.MouseButton1Click:Connect(function()
+            area = a
+            for n, tb in pairs(tabBtns) do
+                tb.BackgroundColor3 = (n == area) and C.on or C.card
+            end
+            sig = ""
+        end))
+    end
+
+    local list = Instance.new("ScrollingFrame")
+    list.Size = UDim2.new(1, -10, 1, -200)
+    list.Position = UDim2.fromOffset(5, 148)
+    list.BackgroundTransparency = 1
+    list.BorderSizePixel = 0
+    list.ScrollBarThickness = 4
+    list.CanvasSize = UDim2.new()
+    list.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    list.Parent = frame
+    local lay = Instance.new("UIListLayout")
+    lay.SortOrder = Enum.SortOrder.LayoutOrder
+    lay.Padding = UDim.new(0, 4)
+    lay.Parent = list
+
+    -- botoes da base
+    local go = btn("buscar ovo escolhido", 5, H - 44, 220, 36, function()
+        if busy then say("ocupado") return end
+        if cfg.auto then say("desligue o auto primeiro") return end
+        if not base then say("salve a base primeiro") return end
+        if not selKey then say("escolha um ovo") return end
+        say("indo...")
+        task.spawn(startRun, selKey)
+    end)
+    go.BackgroundColor3 = C.on
+    go.Font = Enum.Font.GothamBold
+    go.TextSize = 13
+
+    btn("dados", 230, H - 44, 85, 36, function()
+        local egg = resolve(selKey)
+        if not egg then say("escolha um ovo") return end
+        if setclipboard then
+            setclipboard(dumpEgg(egg))
+            say("dados copiados")
+        else
+            say("sem setclipboard")
+        end
+    end)
+
+    local function viewport(egg, size)
+        local vp = Instance.new("ViewportFrame")
+        vp.Size = UDim2.fromOffset(size, size)
+        vp.BackgroundColor3 = Color3.fromRGB(24, 26, 36)
+        vp.BorderSizePixel = 0
+        Instance.new("UICorner", vp).CornerRadius = UDim.new(0, 8)
+        pcall(function()
+            local src
+            for _, c in ipairs(egg:GetChildren()) do
+                if c:IsA("Model") then src = c break end
+            end
+            src = src or egg
+            local m = src:Clone()
+            for _, d in ipairs(m:GetDescendants()) do
+                if d:IsA("BaseScript") then d:Destroy() end
+            end
+            m.Parent = vp
+            local cf, sz = m:GetBoundingBox()
+            m:PivotTo(m:GetPivot() * cf:Inverse())
+            local cam = Instance.new("Camera")
+            local d = math.max(sz.Magnitude * 0.9, 2)
+            cam.CFrame = CFrame.new(Vector3.new(d * 0.5, d * 0.35, d), Vector3.zero)
+            cam.Parent = vp
+            vp.CurrentCamera = cam
+        end)
+        return vp
+    end
+
+    local function refresh()
+        local rows, sg = {}, {}
+        for _, egg in ipairs(scanEggs()) do
+            local a = areaOf(egg)
+            if area == "Todas" or a == area then
+                local name, score = rarityOf(egg)
+                local inc = incomeOf(egg)
+                local k = keyOf(egg)
+                table.insert(rows, { egg = egg, key = k, name = name, score = score, inc = inc or -1, area = a })
+                table.insert(sg, k .. name .. tostring(inc))
+            end
+        end
+        table.sort(rows, function(a, b)
+            if a.score ~= b.score then return a.score > b.score end
+            return a.inc > b.inc
+        end)
+        local s = area .. table.concat(sg, "|") .. tostring(selKey)
+        if s == sig then return end
+        sig = s
+
+        for _, c in ipairs(list:GetChildren()) do
+            if c:IsA("TextButton") then c:Destroy() end
+        end
+        for i, r in ipairs(rows) do
+            local b = Instance.new("TextButton")
+            b.Size = UDim2.new(1, -6, 0, 52)
+            b.BackgroundColor3 = (selKey == r.key) and C.on or C.card
+            b.Text = ""
+            b.BorderSizePixel = 0
+            b.LayoutOrder = i
+            b.Parent = list
+            Instance.new("UICorner", b).CornerRadius = UDim.new(0, 8)
+            local vp = viewport(r.egg, 44)
+            vp.Position = UDim2.fromOffset(4, 4)
+            vp.Parent = b
+            local t = Instance.new("TextLabel")
+            t.Size = UDim2.new(1, -58, 1, 0)
+            t.Position = UDim2.fromOffset(54, 0)
+            t.BackgroundTransparency = 1
+            t.TextXAlignment = Enum.TextXAlignment.Left
+            t.TextColor3 = RC[r.score] or C.txt
+            t.Font = Enum.Font.GothamMedium
+            t.TextSize = 12
+            t.Text = r.name .. "\n" .. r.area .. "  |  $/s " .. (r.inc >= 0 and fmt(r.inc) or "?")
+            t.Parent = b
+            b.MouseButton1Click:Connect(function()
+                selKey = r.key
+                say("escolhido: " .. r.name .. " (" .. r.area .. ")")
+                sig = ""
+            end)
+        end
+    end
+
+    -- arrastar
+    local dragging, startPos, startIn
+    table.insert(conns, frame.InputBegan:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+            if i.Position.Y - frame.AbsolutePosition.Y < 28 then
+                dragging, startPos, startIn = true, frame.Position, i.Position
+            end
+        end
+    end))
+    table.insert(conns, UIS.InputChanged:Connect(function(i)
+        if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+            local d = i.Position - startIn
+            frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+        end
+    end))
+    table.insert(conns, UIS.InputEnded:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end))
+
+    -- loop do auto-farm
+    task.spawn(function()
+        while running do
+            if cfg.auto and not busy then
+                if not base then
+                    setAuto(false)
+                    say("salve a base primeiro")
+                elseif not getRoot() then
+                    say("auto: esperando o personagem")
+                    task.wait(1)
+                else
+                    local key = pickBest()
+                    if key then
+                        selKey = key
+                        local got, why = startRun(key)
+                        if got then
+                            stats.fails = 0
+                        elseif why ~= "gone" and why ~= "abort" and why ~= "nodrop" then
+                            stats.fails = stats.fails + 1
+                            bad[key] = os.clock() + 15
+                            if stats.fails >= 5 and cfg.auto then
+                                setAuto(false)
+                                say("auto parou: 5 falhas seguidas")
+                            end
+                        end
+                    else
+                        say("auto: sem ovos (" .. minLabel() .. "). esperando")
+                        task.wait(1)
+                    end
+                end
+            end
+            task.wait(0.15)
+        end
+    end)
+
+    -- loop de ui / esp
+    task.spawn(function()
+        while running do
+            if cfg.esp then pcall(updateEsp) end
+            if not busy and not cfg.auto and frame.Visible then pcall(refresh) end
+            pcall(paintTitle)
+            task.wait(1)
+        end
+    end)
+
+    print("[egg] v2 ok")
+end)
+
+if not ok then
+    warn("[egg] erro: " .. tostring(err))
+    if setclipboard then pcall(setclipboard, tostring(err)) end
+end
